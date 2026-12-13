@@ -116,6 +116,14 @@ docker push multinerd/holyarrs-cifs:latest
 
 Publish the corresponding source and build instructions for each distributed version. Prefer immutable version tags for reproducible deployments.
 
+## Automated publishing
+
+The GitHub Actions workflow at `.github/workflows/publish.yml` checks upstream `main` hourly, on changes to the build recipe, and on manual dispatch. It builds Linux amd64 images. Each build is identified by the upstream commit and a hash of the build recipe. Existing images are reused; failed patch checks or regression tests prevent publication.
+
+Configure repository Actions secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub access token with write access). Enable scheduled workflows if using a fork. Run the workflow manually once from the Actions tab.
+
+Successful builds publish a corresponding source archive in GitHub Releases before pushing the commit-specific Docker tag and promoting `latest`. The repository must be publicly accessible for public source distribution. The workflow tracks upstream main, not stable releases. Review failures and update the patch or Dockerfile as necessary; the custom Dockerfile is maintained separately from upstream and does not automatically inherit upstream build recipe changes.
+
 ## Operational limitations
 
 - Run only one instance against a configuration directory. Swarm replica limits and stop-first updates do not fence failed or partitioned nodes.

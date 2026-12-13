@@ -1,0 +1,103 @@
+name: Build and publish HolyArrs CIFS
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['Dockerfile.cifs', 'allow-cifs.patch', '.github/workflows/publish.yml']
+permissions:
+  contents: write
+concurrency:
+  group: holyarrs-cifs-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: multinerd/holyarrs-cifs
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve upstream and build identity
+        id: revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch main https://github.com/HolyArrs/HolyArrs.git upstream
+          sha=$(git -C upstream rev-parse HEAD)
+          recipe=$(sha256sum Dockerfile.cifs allow-cifs.patch .github/workflows/publish.yml | sha256sum | cut -c1-12)
+          tag="upstream-${sha}-${recipe}"
+          version=$(tr -d '\r\n' < upstream/VERSION)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Check published image
+        id: published
+        env:
+          TAG: ${{ steps.revision.outputs.tag }}
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$TAG" >/dev/null 2>&1; then
+            echo 'exists=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'exists=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Prepare corresponding source
+        if: steps.published.outputs.exists != 'true'
+        env:
+          TAG: ${{ steps.revision.outputs.tag }}
+          SHA: ${{ steps.revision.outputs.sha }}
+        run: |
+          cp Dockerfile.cifs allow-cifs.patch upstream/
+          git -C upstream apply --check allow-cifs.patch
+          mkdir -p source-package
+          git -C upstream archive --format=tar HEAD | tar -xf - -C source-package
+          cp Dockerfile.cifs allow-cifs.patch README.md source-package/
+          cp .github/workflows/publish.yml source-package/publish.yml
+          printf '%s\n' "$SHA" > source-package/UPSTREAM_COMMIT
+          tar -czf "${TAG}-source.tar.gz" -C source-package .
+      - name: Build and test image
+        if: steps.published.outputs.exists != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: upstream
+          file: upstream/Dockerfile.cifs
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.IMAGE }}:${{ steps.revision.outputs.tag }}
+          build-args: VERSION=${{ steps.revision.outputs.version }}-cifs
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.revision.outputs.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Publish corresponding source
+        if: steps.published.outputs.exists != 'true'
+        env:
+          TAG: ${{ steps.revision.outputs.tag }}
+          SHA: ${{ steps.revision.outputs.sha }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes "Corresponding source and build recipe for upstream commit $SHA." --latest=false
+          fi
+          gh release upload "$TAG" "${TAG}-source.tar.gz" --clobber
+      - name: Push immutable image
+        if: steps.published.outputs.exists != 'true'
+        env:
+          TAG: ${{ steps.revision.outputs.tag }}
+        run: docker push "$IMAGE:$TAG"
+      - name: Promote latest
+        env:
+          TAG: ${{ steps.revision.outputs.tag }}
+        run: |
+          set -euo pipefail
+          target=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}')
+          current=$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{json .Manifest}}' 2>/dev/null || true)
+          if [ "$target" != "$current" ]; then
+            docker buildx imagetools create --prefer-index=false --tag "$IMAGE:latest" "$IMAGE:$TAG"
+          fi
