@@ -1,0 +1,74 @@
+--- a/app/backend/internal/core/files/configfolder.go
++++ b/app/backend/internal/core/files/configfolder.go
+@@ -49,6 +49,17 @@
+ // FuseFolderAllowed reports the FUSE folder override.
+ func FuseFolderAllowed() bool { return on(EnvAllowFuseFolder) }
+ 
++// EnvAllowCIFSFolder explicitly enables unsupported SMB storage.
++const EnvAllowCIFSFolder = "HOLYARRS_ALLOW_CIFS_FOLDER"
++
++func CIFSFolderAllowed(kind string) bool {
++ switch kind {
++ case "cifs", "smb", "smb2", "smb3":
++  return on(EnvAllowCIFSFolder)
++ }
++ return false
++}
++
+ // ConfigInMemoryAllowed reports the in-memory override.
+ func ConfigInMemoryAllowed() bool { return on(EnvConfigInMemory) }
+ 
+--- a/app/backend/internal/core/database/store.go
++++ b/app/backend/internal/core/database/store.go
+@@ -341,7 +341,10 @@
+ 	}
+ 	switch {
+ 	case !share:
+-	case files.UnraidUserShare(kind, mount(dir)):
++	case files.CIFSFolderAllowed(kind):
++        rollback = true
++        log.Printf("holyarrs: warning: unsupported CIFS config folder %s (%s), enabled by %s; using rollback journal and full sync; database corruption remains possible", dir, kind, files.EnvAllowCIFSFolder)
++    case files.UnraidUserShare(kind, mount(dir)):
+ 		rollback = true
+ 		log.Printf("holyarrs: warning: config folder %s is on an Unraid user share (fuse.shfs), so the database runs in a slower, safer mode (rollback journal, full sync); %s", dir, files.UnraidShareFix)
+ 	case files.InMemory(kind):
+--- a/app/backend/internal/health/doctor.go
++++ b/app/backend/internal/health/doctor.go
+@@ -415,7 +415,9 @@
+ 			r.add(s, StatusFail, "in memory ("+kind+"); everything in it is lost at the next restart, so HolyArrs will not start",
+ 				"put /config on a disk (on Unraid: /mnt/<pool>/appdata/holyarrs, and check that the pool exists)")
+ 		}
+-	case files.UnraidUserShare(kind, configMountType(dir)):
++	case files.CIFSFolderAllowed(kind):
++        r.add(s, StatusWarn, "on unsupported SMB storage ("+kind+"); using rollback journal and full sync; database corruption remains possible", "use local storage for production")
++    case files.UnraidUserShare(kind, configMountType(dir)):
+ 		unraid = true
+ 		r.add(s, StatusWarn, "on an Unraid user share (fuse.shfs), so the database runs in a slower, safer mode (rollback journal, full sync); if the mover moves the database while HolyArrs runs, it can be damaged", files.UnraidShareFix)
+ 	case kind == "fakeowner" && files.DesktopFolderAllowed():
+--- a/app/backend/internal/core/database/unraid_share_test.go
++++ b/app/backend/internal/core/database/unraid_share_test.go
+@@ -314,3 +314,24 @@
+ 		t.Fatalf("snapshot rows %d, want 2", n)
+ 	}
+ }
++
++func TestCustomCIFSOverride(t *testing.T) {
++ for _, kind := range []string{"cifs", "smb", "smb2", "smb3"} {
++  t.Run(kind, func(t *testing.T) {
++   opt := Options{NetworkShare: shareAs(kind), MountType: mountAs("cifs")}
++   t.Setenv(files.EnvAllowCIFSFolder, "")
++   if _, err := Open(t.TempDir(), opt); !errors.Is(err, ErrNetworkShare) { t.Fatalf("expected refusal, got %v", err) }
++   t.Setenv(files.EnvAllowCIFSFolder, "1")
++   s, err := Open(t.TempDir(), opt)
++   if err != nil { t.Fatal(err) }
++   defer s.Close()
++   if !s.RollbackJournal() { t.Fatal("rollback disabled") }
++   for _, w := range []*writer{s.main, s.events} {
++    if journalOf(t, w.db) != "delete" || syncOf(t, w.db) != 2 { t.Fatal("incorrect journal or sync") }
++   }
++   put512(t, s, "test")
++   if count512(t, s.Read()) != 1 { t.Fatal("readback failed") }
++   if _, err := Open(t.TempDir(), Options{NetworkShare: shareAs("nfs")}); !errors.Is(err, ErrNetworkShare) { t.Fatalf("NFS must remain refused: %v", err) }
++  })
++ }
++}
