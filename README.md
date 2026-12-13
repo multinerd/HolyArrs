@@ -1,3 +1,6 @@
+# AS OF HOLYARRS RELEASE 1.4.0, THIS REPO WILL BE MADE OBSOLETE.
+
+
 # HolyArrs CIFS Override
 
 An independent HolyArrs distribution providing an explicit, experimental override for configuration directories hosted on SMB/CIFS storage.
